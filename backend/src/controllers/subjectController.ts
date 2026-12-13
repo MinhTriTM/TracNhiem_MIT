@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { getSubjects, getQuizzes, getQuizData } from '../utils/fileUtils';
+import { getSubjects, getQuizzes, getQuizData, isValidId } from '../utils/fileUtils';
 
 export const getAllSubjects = (req: Request, res: Response) => {
     try {
@@ -14,13 +14,16 @@ export const getAllSubjects = (req: Request, res: Response) => {
 export const getSubjectDetails = (req: Request, res: Response) => {
     try {
         const { subjectId } = req.params;
+        if (!isValidId(subjectId)) {
+            return res.status(400).json({ error: 'Mã môn học không hợp lệ' });
+        }
         const subjects = getSubjects();
         const subject = subjects.find(s => s.id === subjectId);
-        
+
         if (!subject) {
             return res.status(404).json({ error: 'Không tìm thấy môn học' });
         }
-        
+
         const quizzes = getQuizzes(subjectId);
         res.json({ ...subject, quizzes });
     } catch (error) {
@@ -33,20 +36,31 @@ export const getQuiz = (req: Request, res: Response) => {
     try {
         const { subjectId, quizId } = req.params;
         const { mode } = req.query; // mode=practice will include answers
-        
+
+        if (!isValidId(subjectId) || !isValidId(quizId)) {
+            return res.status(400).json({ error: 'Mã môn học hoặc bài thi không hợp lệ' });
+        }
+
+        // Answers are only ever returned to an authenticated caller.
+        // requireApiToken already gates the whole API; this is defence in
+        // depth so practice mode can never leak answers if routes change.
+        if (mode === 'practice' && !req.authenticated) {
+            return res.status(401).json({ error: 'Chưa xác thực' });
+        }
+
         let data: any;
-        
+
         if (quizId === 'random' || quizId === 'all') {
             const quizNames = getQuizzes(subjectId);
             let allQuestions: any[] = [];
-            
+
             for (const name of quizNames) {
                 const quizData = getQuizData(subjectId, name);
                 if (quizData && quizData.questions) {
                     allQuestions = [...allQuestions, ...quizData.questions];
                 }
             }
-            
+
             if (quizId === 'random') {
                 // Shuffle and take 50
                 allQuestions = allQuestions.sort(() => Math.random() - 0.5).slice(0, 50);
@@ -65,12 +79,12 @@ export const getQuiz = (req: Request, res: Response) => {
         } else {
             data = getQuizData(subjectId, quizId);
         }
-        
-        if (!data) {
+
+        if (!data || !Array.isArray(data.questions)) {
             return res.status(404).json({ error: 'Không tìm thấy bài thi' });
         }
-        
-        // Ẩn đáp án nếu không phải chế độ luyện tập
+
+        // Ẩn đáp án nếu không phải chế độ luyện tập (đã xác thực ở trên)
         const sanitizedQuestions = data.questions.map((q: any) => {
             if (mode === 'practice') {
                 return q; // Trả về cả đáp án cho chế độ hiện đáp án ngay
@@ -78,7 +92,7 @@ export const getQuiz = (req: Request, res: Response) => {
             const { answer, ...rest } = q;
             return rest;
         });
-        
+
         res.json({
             chapter: data.chapter,
             total: data.total,
@@ -93,32 +107,33 @@ export const getQuiz = (req: Request, res: Response) => {
 export const submitQuiz = (req: Request, res: Response) => {
     try {
         const { subjectId, quizId } = req.params;
-        const { answers } = req.body;
-        
+        const { answers } = req.body || {};
+
+        if (!isValidId(subjectId) || !isValidId(quizId)) {
+            return res.status(400).json({ error: 'Mã môn học hoặc bài thi không hợp lệ' });
+        }
+        if (!Array.isArray(answers)) {
+            return res.status(400).json({ error: 'answers phải là một mảng' });
+        }
+
         let questions: any[] = [];
-        
+
         if (quizId === 'random' || quizId === 'all') {
-            // Re-fetch everything (this might be inconsistent if randomized is truly random each time)
-            // For submit, we usually need the same question list. 
-            // In a better design, we'd sessionize this. 
-            // For now, let's assume the frontend sends the whole question list back or we handle it differently.
-            // Actually, if we use mode=practice, we don't necessarily need a formal submit if we check locally.
-            // But let's try to handle it.
             return res.status(400).json({ error: 'Submit not supported for virtual quizzes. Use practice mode results.' });
         } else {
             const data = getQuizData(subjectId, quizId);
-            if (!data) return res.status(404).json({ error: 'Không tìm thấy bài thi' });
+            if (!data || !Array.isArray(data.questions)) return res.status(404).json({ error: 'Không tìm thấy bài thi' });
             questions = data.questions;
         }
-        
+
         let correctCount = 0;
         const results: any[] = [];
-        
+
         questions.forEach((q: any, index: number) => {
             const userAnswer = answers[index];
             const isCorrect = userAnswer === q.answer;
             if (isCorrect) correctCount++;
-            
+
             results.push({
                 question: q.question,
                 userAnswer: userAnswer || null,
@@ -126,9 +141,9 @@ export const submitQuiz = (req: Request, res: Response) => {
                 isCorrect
             });
         });
-        
+
         const score = (correctCount / questions.length) * 10;
-        
+
         res.json({
             total: questions.length,
             correctCount,
